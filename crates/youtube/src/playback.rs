@@ -7,7 +7,10 @@
 //! from a [`ranged::Reach`] download of its own, started at the segment's first byte. The
 //! threads, the queue, the preload, the gapless join and the loudness gain are the engine's.
 
+use std::path::PathBuf;
 use std::sync::Arc;
+mod session;
+use session::Session;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -80,6 +83,15 @@ pub struct Loaded {
 
 /// Starts the playback engine for a session, signed in, a guest or offline.
 pub fn factory(api: Arc<YtMusic>) -> Arc<dyn PlaybackFactory> {
+    with_session(Session::new(api, None))
+}
+
+pub(super) fn guest_factory(api: Arc<YtMusic>, player: PathBuf) -> Arc<dyn PlaybackFactory> {
+    with_session(Session::new(api, cfg!(target_os = "ios").then_some(player)))
+}
+
+fn with_session(api: Session<YtMusic>) -> Arc<dyn PlaybackFactory> {
+    let api = Arc::new(api);
     engine::factory(move |config| YouTube {
         api: api.clone(),
         media: ranged::media("youtube", reqwest::Client::new),
@@ -88,7 +100,7 @@ pub fn factory(api: Arc<YtMusic>) -> Arc<dyn PlaybackFactory> {
 }
 
 struct YouTube {
-    api: Arc<YtMusic>,
+    api: Arc<Session<YtMusic>>,
     /// The client a seek's own download asks the stream host with.
     media: reqwest::Client,
     /// Where played tracks are kept, so playing one again asks YouTube for nothing.
@@ -140,8 +152,7 @@ impl Fetch for YouTube {
     }
 
     /// Opens the stream and waits for the preroll, giving a stalled attempt one more go before
-    /// failing. Only a timeout is retried, since a refusal from the stream host is as final the
-    /// second time.
+    /// failing. An iPhone guest can also try once with a fresh session on a sign-in prompt.
     async fn load(&self, track: &TrackId, ask: Ask) -> Result<Loaded> {
         let id = track.require_provider()?;
         let ceiling = ceiling(ask.quality);
@@ -149,9 +160,23 @@ impl Fetch for YouTube {
             return Ok(loaded);
         }
         let mut attempt = 1;
+        let mut request = self.api.request();
         loop {
-            let opened = attempt_open(&self.api, &self.media, id, ceiling, self.shelf.as_ref());
-            match opened.await {
+            let result = attempt_open(
+                &request.client,
+                &self.media,
+                id,
+                ceiling,
+                self.shelf.as_ref(),
+            )
+            .await;
+            match result {
+                Err(error)
+                    if error.is::<ytmusic::SignInRequired>()
+                        && request.refresh(super::YouTubeProvider::anonymous) =>
+                {
+                    continue;
+                }
                 Err(error) if attempt < ATTEMPTS && error.is::<tokio::time::error::Elapsed>() => {
                     log::warn!("playback: {id} stalled, trying again: {error:#}");
                     attempt += 1;

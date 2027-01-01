@@ -162,9 +162,13 @@ impl YouTubeProvider {
     }
 
     fn guest_client(&self) -> Arc<YtMusic> {
+        Self::anonymous(self.player.clone())
+    }
+
+    fn anonymous(player: PathBuf) -> Arc<YtMusic> {
         Arc::new(
             YtMusic::anonymous()
-                .cache_player(self.player.clone())
+                .cache_player(player)
                 .mint_po_tokens(Arc::new(Minter)),
         )
     }
@@ -217,7 +221,7 @@ impl YouTubeProvider {
             },
             features: features(&client),
             api: client,
-            playback: playback::factory(api),
+            playback: playback::guest_factory(api, self.player.clone()),
             shape: Shape::Saved,
             authenticated: false,
         }
@@ -448,7 +452,12 @@ impl MusicProvider for YouTubeProvider {
                 authuser,
                 page_id,
             } => self.cookie_client(&cookies, authuser, page_id.as_deref()),
-            Saved::Guest => self.guest_client(),
+            Saved::Guest => {
+                return Some(playback::guest_factory(
+                    self.guest_client(),
+                    self.player.clone(),
+                ));
+            }
         };
         Some(playback::factory(api))
     }
